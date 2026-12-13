@@ -38,7 +38,7 @@ For an existing clone, run `git submodule update --init --recursive`. The source
 
 ### 2. Prepare Learner Streams
 
-MathDial is the shortest path from public data to a trained checkpoint. The importer preserves the released training and test partitions. A fixed seed reserves validation dialogues within training.
+MathDial is the shortest path from public data to a trained checkpoint. The importer preserves the released training and test partitions. A fixed seed reserves validation dialogues within training. The importer skips turns without a binary label or a skill annotation. Check `*.counts.json` for retained streams, events and scored events in each split.
 
 ```bash
 python prepare.py --output data/mathdial.jsonl dialogue
@@ -60,12 +60,25 @@ Use `--fold 0` through `--fold 4` to partition structured logs by learner. Each 
 ### 3. Train and Evaluate the Fast Tracer
 
 ```bash
-python run.py train --bundle data/mathdial.pt --out runs/fast --seed 0
+python run.py train --bundle data/mathdial.pt --out runs/fast --seed 0 --chunk 1
 python run.py evaluate --bundle data/mathdial.pt --checkpoint runs/fast/best.pt --out results/fast
-python audit.py stability --bundle data/eedi-0.pt --checkpoint runs/eedi-0/best.pt --out results/eedi-stability.json
+python run.py train --bundle data/eedi-0.pt --out runs/eedi-0
+python run.py evaluate --bundle data/eedi-0.pt --checkpoint runs/eedi-0/best.pt --out results/eedi-0
 ```
 
-Train the Eedi checkpoint for the third command with `python run.py train --bundle data/eedi-0.pt --out runs/eedi-0`. Training uses 50 epochs, AdamW, 512-turn truncated backpropagation and session-aligned chunks of up to 16 turns. Evaluation applies one update per observed answer. It writes per-turn predictions and AUC, accuracy, Brier score, negative log-likelihood and 15-bin expected calibration error. Resume an interrupted training run at its last completed epoch with `--resume`.
+Training uses 50 epochs, AdamW and 512-turn truncated backpropagation. Dialogue updates default to one turn so that the next prediction uses the previous reply. Structured logs default to chunks of up to 16 turns. Evaluation updates the memory after each observed answer. For questions submitted together, it scores the entire group before observing any of its answers. The evaluator writes predictions, AUC, accuracy, Brier score, negative log-likelihood and 15-bin expected calibration error. Resume an interrupted training run at its last completed epoch with `--resume`.
+
+To evaluate later arrivals and long histories, prepare a separate bundle for each protocol. The Junyi command reads absolute presentation times from newly imported logs. It sets global 70/10/20 cutoffs, keeps timestamp ties together, and replays each learner's earlier answers before scoring the target interval. Unseen items use a shared zero offset. EdNet-KT1 uses an 80/10/10 learner split. All questions in the same solving attempt are scored before any answer is applied. Its long-history cohort starts after 1,000 completed answers.
+
+```bash
+python deployment.py --out data/forward.jsonl junyi --events data/junyi.jsonl
+python deployment.py --out data/ednet.jsonl ednet --logs data/EdNet-KT1 --catalog data/contents/questions.csv
+for dataset in forward ednet; do
+  python bundle.py --events "data/$dataset.jsonl" --out "data/$dataset.pt"
+  python run.py train --bundle "data/$dataset.pt" --out "runs/$dataset"
+  python run.py evaluate --bundle "data/$dataset.pt" --checkpoint "runs/$dataset/best.pt" --out "results/$dataset"
+done
+```
 
 <p align="center">
   <img src="./figs/retention.png" width="95%" alt="Off-topic drift, time-gap retention and four-parameter response curves">
@@ -87,7 +100,9 @@ python dialogues.py resolution --bundle data/mathdial.pt --checkpoint runs/fast/
 
 The generator targets 1,500 new verified dialogues and filters against held-out MathDial and MathTutorBench problems. It records the source ID, teacher revision and checks for each accepted dialogue. Alignment freezes the tracer and trains the prefix bridge and rank-16 LoRA adapters. Slow predictions are requested when binary entropy exceeds 0.62 nats and blended equally with the fast prediction.
 
-MultiSession carries state across up to five held-out dialogues in the same semantic unit. These trajectories are constructed from separate sessions. Add `--multisession` to fast-tracer training to train and validate on within-split trajectories, then align the bridge to that checkpoint. Supply `--manifest` to dialogue evaluation with an array of ordered dialogue-ID arrays to replay an exact grouping. Resolution scores the pre-final-turn prediction on a seeded sample of 105 independent resolutions and 105 unresolved or revealed outcomes. Use `--prior-only` for a history-reset control.
+MultiSession carries state across up to five held-out dialogues in the same semantic unit. Units use training-only centroids and a minimum-distance assignment with capacities in groups of five, allowing one short group. The trajectories are constructed from separate sessions. Add `--multisession` to fast-tracer training to train and validate on within-split trajectories, then align the bridge to that checkpoint.
+
+Resolution scores the pre-final-turn prediction on a seeded sample of 105 independent resolutions and 105 unresolved or revealed outcomes. Both modes export the selected IDs to `manifest.json`. Pass this file back with `--manifest` to replay the same ordered groups or balanced sample. Use `--prior-only` for a history-reset control.
 
 <p align="center">
   <img src="./figs/routing.png" width="95%" alt="Drift, plasticity and the accuracy versus slow-call trade-off">
@@ -137,7 +152,7 @@ python run.py train --bundle data/bkt-transfer.pt --out runs/bkt-transfer
 python simulate.py evaluate --bundle data/bkt-transfer.pt --checkpoint runs/bkt-transfer/best.pt --latents data/bkt-transfer/test-latents.npz --out results/mastery.json
 ```
 
-The simulator produces six four-skill chains, held-out latent trajectories and an exact chain-filter oracle. Omit `--transfer` to disable parent-to-child learning.
+The simulator produces six four-skill chains, held-out latent trajectories and an exact chain-filter oracle. Omit `--transfer` to disable parent-to-child learning. Generate the events and latents together. Evaluation checks the practice schedule and responses for every learner. A successor enters the transfer cohort after its parent is practised and leaves when it is practised directly.
 
 <p align="center">
   <img src="./figs/robustness.png" width="95%" alt="Response noise, graph perturbation and key-width sensitivity">

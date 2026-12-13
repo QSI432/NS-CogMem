@@ -44,12 +44,14 @@ def build(args):
         raise ValueError("fold must be 0..4")
     ids = []
     official = {}
+    protocols = set()
     stems = set()
     for s in jsonl(args.events):
         if s.get("split") == "comta":
             continue
         uid = str(s["id"])
         ids.append(uid)
+        protocols.add(s.get("protocol", "standard"))
         if args.unseen_fraction:
             stems.update(str(e["item"]) for e in s["turns"])
         if s.get("split"):
@@ -58,6 +60,9 @@ def build(args):
         raise ValueError("Expected unique, nonempty learner streams")
     if official and len(official) != len(ids):
         raise ValueError("Mixed split conventions")
+    if len(protocols) != 1:
+        raise ValueError("Build one evaluation protocol per bundle")
+    protocol = protocols.pop()
     if args.manifest:
         splits = json.loads(args.manifest.read_text(encoding="utf8"))
         if set(splits) != set(ids):
@@ -70,8 +75,13 @@ def build(args):
             splits[uid] = official.get(uid, "test" if i % 5 == args.fold else "train")
         train = sorted(u for u in ids if splits[u] == "train")
         Random(args.seed + args.fold).shuffle(train)
-        for u in train[: max(1, len(train) // 10)]:
-            splits[u] = "valid"
+        if "valid" not in official.values():
+            for u in train[: max(1, len(train) // 10)]:
+                splits[u] = "valid"
+    if "valid" in official.values() and splits != official:
+        raise ValueError(
+            "The supplied protocol already defines validation and test membership"
+        )
     if set(splits.values()) != {"train", "valid", "test"}:
         raise ValueError("Expected train, valid and test splits")
     if official and any(
@@ -92,6 +102,14 @@ def build(args):
     skills = {}
     sets = {}
     tags = {}
+    # Index training distractors before reading any held-out learner. Otherwise
+    # the same answer can be silently dropped depending on input row order.
+    for s in jsonl(args.events):
+        if s.get("split") == "comta" or splits[str(s["id"])] != "train":
+            continue
+        for e in s["turns"]:
+            if not e["y"] and e.get("tag") and str(e["item"]) not in withheld:
+                tags.setdefault(e["tag"], len(tags))
     seq = []
     train_sets = set()
     if not 0 <= args.train_noise <= 1 or not 0 <= args.edge_dropout <= 1:
@@ -129,11 +147,7 @@ def build(args):
             if e["y"] not in (0, 1):
                 raise ValueError("Expected binary response")
             tg = e.get("tag") if not e["y"] and (split == "train" or not text) else None
-            mi = (
-                tags.setdefault(tg, len(tags))
-                if tg and split == "train"
-                else tags.get(tg, -1)
-            )
+            mi = tags.get(tg, -1)
             flip = (
                 split == "train"
                 and args.train_noise > 0
@@ -151,6 +165,10 @@ def build(args):
         times = np.asarray(times, np.float64)
         if not len(times) or not np.isfinite(times).all() or np.any(np.diff(times) < 0):
             raise ValueError("Timestamps must be finite and nondecreasing")
+        if not 0 <= int(s.get("score_from", 0)) < len(times):
+            raise ValueError(f"Invalid scoring boundary for {uid}")
+        if notes and len(notes) != len(times):
+            raise ValueError(f"Missing dialogue context for {uid}")
         seq.append(
             dict(
                 id=uid,
@@ -162,6 +180,12 @@ def build(args):
                 t=(times - times[0]).astype(np.float32),
                 tag=np.array(midx, np.int32),
                 notes=notes,
+                score_from=int(s.get("score_from", 0)),
+                forward=protocol == "forward",
+                learner=s.get("learner", uid),
+                attempt=np.asarray([e["attempt"] for e in s["turns"]], np.int32)
+                if protocol == "ednet"
+                else None,
                 resolution=s.get("resolution"),
                 final_probe=(
                     {**s["final_probe"], "t": float(s["final_probe"]["t"] - times[0])}
@@ -170,6 +194,16 @@ def build(args):
                 ),
             )
         )
+    counts = {}
+    for split in ("train", "valid", "test"):
+        members = [s for s in seq if s["split"] == split]
+        if not members:
+            raise ValueError(f"No examples retained for {split}")
+        counts[split] = {
+            "streams": len(members),
+            "events": sum(len(s["q"]) for s in members),
+            "scored_events": sum(len(s["q"]) - s["score_from"] for s in members),
+        }
     for i in skills.values():
         sets.setdefault((i,), len(sets))
     if len(skills) < args.groups:
@@ -203,6 +237,7 @@ def build(args):
         item_emb=features(item_text) if all(has_text) and not args.id_only else None,
         tag_emb=features(tags) if tags and all(has_text) and not args.id_only else None,
         sequences=seq,
+        protocol=protocol,
         train_sets=sorted(train_sets),
         groups=args.groups,
         id_only=args.id_only,
@@ -226,13 +261,20 @@ def build(args):
         "id_only",
         "train_sets",
         "cold_items",
+        "protocol",
     ):
         token.update(json.dumps(ds[k], ensure_ascii=False).encode())
     for k in ("prox", "adj", "domain", "skill_emb", "item_emb", "tag_emb"):
         if ds[k] is not None:
             token.update(memoryview(ds[k].contiguous().numpy()).cast("B"))
     for s in seq:
-        token.update((s["id"] + s["split"]).encode())
+        token.update(
+            json.dumps(
+                [s["id"], s["split"], s["timed"], s["score_from"], s["learner"]]
+            ).encode()
+        )
+        if s["attempt"] is not None:
+            token.update(s["attempt"].tobytes())
         token.update(
             json.dumps(
                 [s["notes"], s["resolution"], s["final_probe"]], ensure_ascii=False
@@ -241,11 +283,16 @@ def build(args):
         for k in ("q", "set", "y", "t", "tag"):
             token.update(s[k].tobytes())
     ds["fingerprint"] = token.hexdigest()
+    ds["counts"] = counts
     temp = args.out.with_suffix(".partial")
     torch.save(ds, temp)
     temp.replace(args.out)
     args.out.with_suffix(".splits.json").write_text(
         json.dumps(splits, ensure_ascii=False), encoding="utf8"
+    )
+    args.out.with_suffix(".counts.json").write_text(
+        json.dumps({"fingerprint": ds["fingerprint"], "splits": counts}, indent=2),
+        encoding="utf8",
     )
 
 

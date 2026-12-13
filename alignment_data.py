@@ -41,6 +41,8 @@ def math_value(s):
 
 
 def generate(args):
+    if args.count <= 0:
+        raise ValueError("--count must be positive")
     ds = load(args.bundle)
     pool = {s["id"]: s for s in ds["sequences"] if s["split"] == "train"}
     rows = list(jsonl(args.events))
@@ -61,6 +63,12 @@ def generate(args):
     source = [
         r for r in rows if r["id"] in pool and r.get("reference") and r.get("problem")
     ]
+    for row in source:
+        stream = pool[row["id"]]
+        if row["split"] != "train" or any(
+            ds["texts"][q] != row["problem"] for q in stream["q"]
+        ):
+            raise ValueError("The alignment events and training bundle do not match")
     rng = Random(args.seed)
     rng.shuffle(source)
     args.out.parent.mkdir(exist_ok=True, parents=True)
@@ -70,6 +78,8 @@ def generate(args):
     existing = list(jsonl(progress)) if progress.exists() else []
     if any(r["config"] != config for r in existing):
         raise ValueError("Resume settings differ")
+    if len(existing) > args.count:
+        raise ValueError("Existing partial corpus exceeds --count")
     accepted = {r["dialogue_id"] for r in existing}
     unique = {r["transcript_hash"] for r in existing}
     eligible = []

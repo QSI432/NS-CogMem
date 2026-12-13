@@ -5,6 +5,7 @@ from collections import defaultdict
 from random import Random
 import numpy as np
 from sklearn.cluster import KMeans
+from scipy.optimize import linear_sum_assignment
 
 
 def combined(ds, streams, manifest):
@@ -24,10 +25,22 @@ def combined(ds, streams, manifest):
     clusters = KMeans(n_clusters=min(24, len(train)), n_init=10, random_state=0).fit(
         np.stack([emb[s["q"][0]].numpy() for s in train])
     )
+    # Allocate whole five-session groups to semantic units. Only the final
+    # group may be short, which avoids one partial trajectory per cluster.
+    distances = clusters.transform(np.stack([emb[s["q"][0]].numpy() for s in streams]))
+    nearest = np.bincount(distances.argmin(axis=1), minlength=clusters.n_clusters)
+    capacity = (nearest // 5) * 5
+    remainder = len(streams) - int(capacity.sum())
+    for unit in np.argsort(-(nearest - capacity), kind="stable"):
+        if not remainder:
+            break
+        n = min(remainder, 5)
+        capacity[unit] += n
+        remainder -= n
+    slots = np.repeat(np.arange(clusters.n_clusters), capacity)
+    _, assignment = linear_sum_assignment(distances[:, slots])
     units = defaultdict(list)
-    for s, unit in zip(
-        streams, clusters.predict(np.stack([emb[s["q"][0]].numpy() for s in streams]))
-    ):
+    for s, unit in zip(streams, slots[assignment], strict=True):
         units[int(unit)].append(s)
     rng = Random(0)
     paths = []

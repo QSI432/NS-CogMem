@@ -32,6 +32,8 @@ def generate(args):
     splits = {}
     truth = []
     successor = []
+    practices = []
+    responses = []
     sq = 0.0
     count = 0
     target_sq = 0.0
@@ -59,6 +61,8 @@ def generate(args):
                         k += 1
                     last = k
                 c, b = divmod(k, 4)
+                # Membership depends only on the observed practice schedule.
+                targets[k] = False
                 if split == "test":
                     estimate = (posterior @ bits).ravel()
                     delta = (estimate - state) ** 2
@@ -76,17 +80,19 @@ def generate(args):
                 emission = np.where(bits[:, b], 0.9, 0.15)
                 post = posterior[c] * (emission if y else 1 - emission)
                 posterior[c] = (post / post.sum()) @ trans[b]
-                targets[k] = False
+                if b < 3 and args.transfer:
+                    targets[k + 1] = True
                 if not known:
                     state[k] = rng.random() < 0.16
                 elif b < 3 and args.transfer:
-                    targets[k + 1] = True
                     if not state[k + 1]:
                         state[k + 1] = rng.random() < 0.08
             f.write(json.dumps({"id": uid, "timed": False, "turns": turns}) + "\n")
             if split == "test":
                 truth.append(latent)
                 successor.append(sub)
+                practices.append([int(e["item"].split("-")[1]) for e in turns])
+                responses.append([e["y"] for e in turns])
     with (args.out / "edges.csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["source", "target", "weight"])
@@ -97,6 +103,10 @@ def generate(args):
         args.out / "test-latents.npz",
         truth=truth,
         successor=successor,
+        practices=np.asarray(practices, dtype=np.uint8),
+        responses=np.asarray(responses, dtype=np.uint8),
+        seed=args.seed,
+        transfer=args.transfer,
         ids=np.array([k for k, v in splits.items() if v == "test"]),
     )
     (args.out / "splits.json").write_text(json.dumps(splits))
@@ -139,11 +149,36 @@ def evaluate(args):
     subsq = 0.0
     subcnt = 0
     with np.load(args.latents, allow_pickle=False) as data:
-        if set(data["ids"]) != set(streams):
+        if len(data["ids"]) != len(streams) or set(data["ids"]) != set(streams):
             raise ValueError("Latent file differs from test fold")
+        if not {"practices", "responses", "seed", "transfer"}.issubset(data.files):
+            raise ValueError(
+                "Regenerate the simulation to include the practice and response history"
+            )
+        practices, responses = data["practices"], data["responses"]
+        seed, transfer = int(data["seed"]), bool(data["transfer"])
         truth = np.unpackbits(data["truth"], axis=-1)
         mask = np.unpackbits(data["successor"], axis=-1).astype(bool)
         ids_test = data["ids"]
+    shape = (len(streams), 200)
+    if (
+        truth.shape != (*shape, 24)
+        or mask.shape != truth.shape
+        or practices.shape != shape
+        or responses.shape != shape
+        or practices.max() >= 24
+    ):
+        raise ValueError("Invalid simulation dimensions or practice IDs")
+    item_ids, set_ids = qs.cpu().numpy(), ss.cpu().numpy()
+    for i, uid in enumerate(ids_test):
+        s = streams[uid]
+        if (
+            not np.array_equal(s["q"], item_ids[practices[i]])
+            or not np.array_equal(s["set"], set_ids[practices[i]])
+            or not np.array_equal(s["y"], responses[i])
+            or not np.array_equal(s["t"], np.arange(200))
+        ):
+            raise ValueError(f"Mismatched simulation events for {uid}")
     for i, uid in enumerate(ids_test):
         s = streams[uid]
         session = Session(model)
@@ -162,6 +197,8 @@ def evaluate(args):
     args.out.write_text(
         json.dumps(
             {
+                "seed": seed,
+                "transfer": transfer,
                 "all_rmse": float(np.sqrt(sq / cnt)),
                 "successor_n": subcnt,
                 "successor_rmse": float(np.sqrt(subsq / subcnt)) if subcnt else None,

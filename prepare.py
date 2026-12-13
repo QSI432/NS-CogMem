@@ -5,6 +5,7 @@ import ast
 import csv
 import hashlib
 import json
+import math
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -72,11 +73,10 @@ def dialogue(args):
                     final_probe = {
                         "history": len(turns),
                         "text": question,
-                        "prompt": teacher,
-                        "t": j,
+                        "t": len(turns),
                     }
                 if j == len(d) - 1 and kcs:
-                    if "expected_result" in meta:
+                    if correct is not None and "expected_result" in meta:
                         correct = meta["expected_result"] == "Answer Accepted"
                     elif correct is not None:
                         correct = {"Yes": True, "No": False}.get(
@@ -92,7 +92,7 @@ def dialogue(args):
                     "text": question,
                     "kcs": kcs,
                     "y": int(correct),
-                    "t": j,
+                    "t": len(turns),
                     "prompt": teacher,
                     "student": t.get("student", ""),
                 }
@@ -194,11 +194,14 @@ def junyi(args):
                 duration = float(r["time_taken"])
             except (TypeError, ValueError):
                 continue
-            if duration < 0:
+            if not math.isfinite(end) or not math.isfinite(duration) or duration < 0:
                 continue
+            uid = r.get("user_id") or r.get("uuid")
+            if not uid:
+                raise ValueError("Junyi logs require a user_id or uuid column")
             # Preserve completion order when clamping reconstructed starts.
             yield (
-                r.get("user_id") or r.get("uuid"),
+                uid,
                 epoch_hours(end),
                 {
                     "start": epoch_hours(end) - duration / 3600,
@@ -211,6 +214,7 @@ def junyi(args):
     for seq in from_logs(events(), 20):
         previous = 0.0
         origin = seq["turns"][0]["start"]
+        seq["origin"] = origin
         for turn in seq["turns"]:
             previous = max(previous, turn.pop("start") - origin)
             turn["t"] = previous

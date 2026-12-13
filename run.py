@@ -1,6 +1,7 @@
 """Phase-one training, sequential held-out evaluation and paired predictions."""
 
 import argparse
+from array import array
 import json
 from pathlib import Path
 from random import Random
@@ -46,14 +47,24 @@ def measure(y, p):
 
 def packs(group, chunk, window=512):
     sizes = [len(s["q"]) for s in group]
-    for start in range(0, max(sizes), window):
-        pos = [min(start, n) for n in sizes]
-        end = [min(start + window, n) for n in sizes]
+    pos = [0] * len(group)
+    while pos != sizes:
+        end = [min(start + window, n) for start, n in zip(pos, sizes)]
+        for i, s in enumerate(group):
+            attempts = s.get("attempt")
+            if attempts is not None:
+                # Keep an entire simultaneous testlet on one side of a truncation.
+                while end[i] < sizes[i] and attempts[end[i]] == attempts[end[i] - 1]:
+                    end[i] += 1
         while pos != end:
             slots = []
             for i, (s, j, stop) in enumerate(zip(group, pos, end)):
                 k = min(j + chunk, stop)
-                if s["timed"] and k > j + 1:
+                if s.get("attempt") is not None and j < stop:
+                    k = j + 1
+                    while k < stop and s["attempt"][k] == s["attempt"][j]:
+                        k += 1
+                elif s["timed"] and k > j + 1:
                     gaps = np.flatnonzero(np.diff(s["t"][j:k]) > 1.0)
                     if len(gaps):
                         k = j + 1 + int(gaps[0])
@@ -96,10 +107,27 @@ def restore(bundle, path):
     return model
 
 
+def score_attempt(model, state, tensors):
+    q, si, t, _, _, _ = tensors
+    if q.shape[1] == 1:
+        state, _, read = model.chunk(state, tensors)
+        return state.detached(), read["p"].detach()
+    # All answers become available together. First predict every question
+    # from the same entrance memory, then commit feedback in recorded order.
+    with torch.no_grad():
+        entry = model.enter(state, t[:, 0])
+        prob = model.readout(entry[:, None], q, si.to(q.device))["p"]
+    for j in range(q.shape[1]):
+        state, _, _ = model.chunk(state, tuple(x[:, j : j + 1] for x in tensors))
+        state = state.detached()
+    return state, prob
+
+
 def evaluate(model, streams, batch_size, output=None, eligible_items=None):
     model.eval()
-    all_p = []
-    all_y = []
+    all_p = array("f")
+    all_y = array("b")
+    cohorts = {}
     if not streams:
         raise ValueError("Empty evaluation split")
     if output:
@@ -113,37 +141,49 @@ def evaluate(model, streams, batch_size, output=None, eligible_items=None):
                 torch.tensor([s["t"][0] for s in group], device="cuda")
             )
             for tensors, slots, _ in packs(group, 1):
-                state, _, read = model.chunk(state, tensors)
-                state = state.detached()
-                prob = read["p"].detach().cpu().numpy()
+                state, pred = score_attempt(model, state, tensors)
+                prob = pred.cpu().numpy()
                 for i, (a, b) in enumerate(slots):
-                    if a == b:
-                        continue
                     s = group[i]
-                    if eligible_items is not None and s["q"][a] not in eligible_items:
-                        continue
-                    y = int(s["y"][a])
-                    p = float(prob[i, 0])
-                    all_y.append(y)
-                    all_p.append(p)
-                    if fp:
-                        fp.write(
-                            json.dumps(
-                                {
-                                    "id": s["id"],
-                                    "turn": a,
-                                    "y": y,
-                                    "p": p,
-                                    "time": float(s["t"][a]),
-                                    "set": int(s["set"][a]),
-                                }
-                            )
-                            + "\n"
-                        )
+                    for j in range(max(a, s.get("score_from", 0)), b):
+                        if (
+                            eligible_items is not None
+                            and s["q"][j] not in eligible_items
+                        ):
+                            continue
+                        y, p = int(s["y"][j]), float(prob[i, j - a])
+                        all_y.append(y)
+                        all_p.append(p)
+                        if fp:
+                            row = {
+                                "id": s.get("learner", s["id"]),
+                                "turn": j,
+                                "y": y,
+                                "p": p,
+                                "time": float(s["t"][j]),
+                                "set": int(s["set"][j]),
+                            }
+                            cohort = None
+                            if s.get("attempt") is not None:
+                                row["attempt"] = int(s["attempt"][j])
+                                if a >= 1000:
+                                    cohort = "long"
+                            elif s.get("forward"):
+                                cohort = "returning" if s["score_from"] else "new"
+                            if cohort:
+                                row["cohort"] = cohort
+                                if cohort not in cohorts:
+                                    cohorts[cohort] = (array("b"), array("f"))
+                                cy, cp = cohorts[cohort]
+                                cy.append(y)
+                                cp.append(p)
+                            fp.write(json.dumps(row) + "\n")
     finally:
         if fp:
             fp.close()
     result = measure(all_y, all_p)
+    if cohorts:
+        result["cohorts"] = {name: measure(*data) for name, data in cohorts.items()}
     if output:
         temp.replace(output)
     return result
@@ -262,7 +302,9 @@ if __name__ == "__main__":
     tr.add_argument("--ridge", type=float, default=0.1)
     tr.add_argument("--seed", type=int, default=0)
     tr.add_argument("--epochs", type=int, default=50)
-    tr.add_argument("--chunk", type=int, default=16)
+    tr.add_argument(
+        "--chunk", type=int, help="Default: 1 for dialogue, 16 for structured logs"
+    )
     tr.add_argument("--resume", action="store_true")
     tr.add_argument("--multisession", action="store_true")
     tr.add_argument(
@@ -278,12 +320,15 @@ if __name__ == "__main__":
     gpu()
     if (
         args.batch < 1
-        or getattr(args, "chunk", 1) < 1
+        or (getattr(args, "chunk", None) is not None and args.chunk < 1)
         or getattr(args, "epochs", 1) < 1
     ):
         raise ValueError("Positive sizes required")
     ds = load(args.bundle)
     if args.command == "train":
+        if args.chunk is None:
+            dialogue = any(s["notes"] for s in ds["sequences"] if s["split"] == "train")
+            args.chunk = 1 if dialogue else 16
         train(args, ds)
     else:
         model = restore(ds, args.checkpoint)

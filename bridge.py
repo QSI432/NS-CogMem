@@ -181,6 +181,10 @@ class Tutor:
 
 
 def align(args):
+    if args.length < 1 or args.epochs < 1 or args.lr <= 0:
+        raise ValueError("Positive prefix length, epochs and learning rate required")
+    if args.out.exists() and any(args.out.iterdir()):
+        raise FileExistsError("Choose a fresh adapter directory")
     gpu()
     torch.manual_seed(args.seed)
     ds = load(args.bundle)
@@ -219,6 +223,8 @@ def align(args):
                 raise ValueError("Empty dialogue")
             for j, e in enumerate(record["turns"]):
                 i = e["source_turn"]
+                if not 0 <= i < len(s["q"]) or e["prompt"] != ds["texts"][s["q"][i]]:
+                    raise ValueError("Alignment turn does not match its source problem")
                 turn = session.predict(int(s["q"][i]), int(s["set"][i]), float(j))
                 prefix = tutor.prefix(probes(fast, turn))
                 prompt = e["prompt"]

@@ -217,6 +217,8 @@ if __name__ == "__main__":
     ds = load(a.bundle)
     model = restore(ds, a.checkpoint)
     streams = [s for s in ds["sequences"] if s["split"] == "test"][: a.limit]
+    if a.mode == "stability" and ds.get("protocol") in ("ednet", "forward"):
+        raise ValueError("Use run.py evaluate for simultaneous or forward-time cohorts")
     if a.mode == "stability":
         result = stability(model, ds, streams, a)
     elif a.mode == "timing":

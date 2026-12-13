@@ -66,6 +66,10 @@ class ExternalKeys:
 
 
 def main(args):
+    if args.manifest and args.mode not in ("multi", "resolution"):
+        raise ValueError("--manifest is supported for multi and resolution only")
+    if args.per_class < 1 or (args.limit is not None and args.limit < 1):
+        raise ValueError("Expected positive sample sizes")
     gpu()
     ds = load(args.bundle)
     model = restore(ds, args.checkpoint)
@@ -111,15 +115,44 @@ def main(args):
             raise ValueError(
                 "Insufficient eligible dialogues in a resolution class for --per-class"
             )
-        paths = sum((rng.sample(classes[c], args.per_class) for c in (False, True)), [])
-        rng.shuffle(paths)
+        if args.manifest:
+            selected = json.loads(args.manifest.read_text(encoding="utf8"))
+            lookup = {p[0]["id"]: p for group in classes.values() for p in group}
+            if (
+                not isinstance(selected, list)
+                or not all(isinstance(uid, str) and uid in lookup for uid in selected)
+                or len(set(selected)) != len(selected)
+            ):
+                raise ValueError(
+                    "Resolution manifest must list unique eligible test IDs"
+                )
+            paths = [lookup[uid] for uid in selected]
+            if (
+                len(paths) != 2 * args.per_class
+                or sum(p[0]["resolution"] == "Yes" for p in paths) != args.per_class
+            ):
+                raise ValueError(
+                    "Resolution manifest must be balanced at the requested size"
+                )
+        else:
+            paths = sum(
+                (rng.sample(classes[c], args.per_class) for c in (False, True)), []
+            )
+            rng.shuffle(paths)
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.mode in ("multi", "resolution"):
+        ids = [[s["id"] for s in path] for path in paths]
+        selected_ids = ids if args.mode == "multi" else [p[0] for p in ids]
+        (args.out / "manifest.json").write_text(
+            json.dumps(selected_ids, indent=2), encoding="utf8"
+        )
     if args.limit:
         paths = paths[: args.limit]
-    args.out.mkdir(parents=True, exist_ok=True)
     scores = []
     outcomes = []
     calls = 0
-    with (args.out / "predictions.jsonl").open("w", encoding="utf8") as fp:
+    temp = args.out / "predictions.partial"
+    with temp.open("w", encoding="utf8") as fp:
         for sessions in paths:
             learner = Session(model)
             offset = 0.0
@@ -211,6 +244,7 @@ def main(args):
                         learner.observe(y, tag)
                 offset += turns[-1][3] + 1
     result = measure(outcomes, scores)
+    temp.replace(args.out / "predictions.jsonl")
     result.update(trajectories=len(paths), slow_calls=calls, prior_only=args.prior_only)
     (args.out / "metrics.json").write_text(
         json.dumps(result, indent=2), encoding="utf8"

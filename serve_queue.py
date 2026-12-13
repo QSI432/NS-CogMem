@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -15,6 +16,10 @@ def stage(args):
 
     gpu()
     ds = load(args.bundle)
+    if ds.get("protocol", "standard") != "standard":
+        raise ValueError(
+            "Use run.py evaluate for grouped or chronological deployment data"
+        )
     model = restore(ds, args.checkpoint)
     tutor = trained_tutor(args.bridge, ds, args.checkpoint)
     dest = args.out
@@ -82,6 +87,8 @@ def stage(args):
 
 
 def decode(args):
+    # vLLM 0.10.2 handles embedded prompts in its V0 engine.
+    os.environ["VLLM_USE_V1"] = "0"
     from vllm import LLM, SamplingParams
 
     if not torch.cuda.is_available():
@@ -92,6 +99,8 @@ def decode(args):
     llm = LLM(
         model=str(src / "decoder"),
         enable_prompt_embeds=True,
+        generation_config="vllm",
+        enable_prefix_caching=False,
         dtype="bfloat16",
         max_model_len=args.context,
     )
@@ -118,6 +127,10 @@ def decode(args):
                 gen = result.outputs[0]
                 if mac:
                     lp = gen.logprobs[0]
+                    if not all(k in lp for k in yn):
+                        raise RuntimeError(
+                            "Decoder did not return both allowed Yes/No tokens"
+                        )
                     value = torch.softmax(torch.tensor([lp[k].logprob for k in yn]), 0)[
                         1
                     ].item()

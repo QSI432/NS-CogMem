@@ -10,19 +10,28 @@ from sklearn.cluster import KMeans
 
 
 @njit(cache=True)
-def tally(out, offsets, flat, set_ids, times, labels, horizon):
+def tally(out, offsets, flat, set_ids, times, labels, horizon, attempts):
     # At each source attempt, keep exactly the earliest later observation per target KC.
     count = out.shape[0]
     next_pos = np.full(count, -1, np.int64)
-    for i in range(len(set_ids) - 1, -1, -1):
-        s = set_ids[i]
-        for source in flat[offsets[s] : offsets[s + 1]]:
-            for target in range(count):
-                j = next_pos[target]
-                if target != source and j >= 0 and times[j] - times[i] <= horizon:
-                    out[source, target, 2 * labels[i] + labels[j]] += 1
-        for k in flat[offsets[s] : offsets[s + 1]]:
-            next_pos[k] = i
+    end = len(set_ids)
+    while end:
+        start = end - 1
+        while start > 0 and attempts[start - 1] == attempts[end - 1]:
+            start -= 1
+        # Questions submitted together cannot be each other's future evidence.
+        for i in range(start, end):
+            s = set_ids[i]
+            for source in flat[offsets[s] : offsets[s + 1]]:
+                for target in range(count):
+                    j = next_pos[target]
+                    if target != source and j >= 0 and times[j] - times[i] <= horizon:
+                        out[source, target, 2 * labels[i] + labels[j]] += 1
+        for i in range(end - 1, start - 1, -1):
+            s = set_ids[i]
+            for k in flat[offsets[s] : offsets[s + 1]]:
+                next_pos[k] = i
+        end = start
 
 
 def curriculum(bundle, edges, id_only, groups, seed, edge_dropout=0.0):
@@ -59,6 +68,9 @@ def curriculum(bundle, edges, id_only, groups, seed, edge_dropout=0.0):
                 s["t"],
                 s["y"],
                 720.0 if s["timed"] else 50.0,
+                s["attempt"]
+                if s.get("attempt") is not None
+                else np.arange(len(s["y"]), dtype=np.int32),
             )
         counts = torch.as_tensor(out, device="cuda", dtype=torch.float32)
         p0 = (counts[:, :, 1] + 1) / (2 + counts[:, :, :2].sum(-1))

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from hashlib import sha256
 
 import numpy as np
 from numba import njit
@@ -61,6 +62,7 @@ def calculate(spec, reps, seed, base):
     ref = spec["reference"]
     runs = []
     clusters = {}
+    events = {}
     if ref not in names or len(names) < 2:
         raise ValueError("Supply a reference and at least one comparator")
     paths = list(spec["systems"].values())
@@ -73,6 +75,13 @@ def calculate(spec, reps, seed, base):
         first = predictions(base / paths[0][j])
         keys = sorted(first)
         labels = [first[k][0] for k in keys]
+        digest = sha256()
+        for key, label in zip(keys, labels):
+            digest.update(json.dumps((key, label), separators=(",", ":")).encode())
+        if digest.digest() != events.setdefault(stratum, digest.digest()):
+            raise ValueError(
+                "Repeated seeds in a stratum must use identical events and labels"
+            )
         learners = sorted({k[0] for k in keys})
         lookup = {uid: i for i, uid in enumerate(learners)}
         if stratum in clusters and learners != clusters[stratum]:

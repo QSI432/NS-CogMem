@@ -28,9 +28,9 @@ class Session:
     def predict(self, item, skill_set, time, text_emb=None):
         if self.pending is not None:
             raise RuntimeError("Finish the pending turn before starting another")
-        if time < self.state.last.max().item():
-            raise ValueError("Time moved backwards")
         t = torch.tensor([time], dtype=torch.float32, device="cuda")
+        if not (torch.isfinite(t) & (t >= self.state.last.max())).item():
+            raise ValueError("Expected a finite, nondecreasing timestamp")
         decayed = self.model.enter(self.state, t)
         q = torch.tensor([item], device="cuda")
         s = torch.tensor([skill_set], device="cuda")
